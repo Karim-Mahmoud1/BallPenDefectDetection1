@@ -22,4 +22,4 @@ docker:
 	docker build -t ballpen-defect-api .
 
 clean:
-	rm -rf artifacts mlruns data/raw data/live_sample
+	rm -rf artifacts mlruns mlflow.db mlflow.db-shm mlflow.db-wal data/raw data/live_sample

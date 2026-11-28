@@ -10,3 +10,5 @@ data/raw/
 data/live_sample/
 artifacts/
 mlruns/
+mlflow.db*
+vision.db*

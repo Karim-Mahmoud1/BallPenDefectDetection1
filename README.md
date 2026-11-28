@@ -85,11 +85,10 @@ python data/generate_synthetic_data.py --out data/raw --n-per-class 400
 # 4. Start MLflow tracking server
 # IMPORTANT: `mlflow ui` blocks the terminal and keeps running until you stop it
 # (Ctrl+C), so run it in a NEW/separate PowerShell window — not the one you'll
-# use for step 5 onward. In that new window, activate the venv first since
-# activation is per-window and mlflow.exe lives in .venv\Scripts:
-cd "path\to\BallPenDefectDetection"
-.venv\Scripts\Activate.ps1
-mlflow ui --backend-store-uri ./mlruns
+# use for step 5 onward. Open that terminal in this project folder, activate
+# the venv, then use the same SQLite database configured for training:
+.\.venv\Scripts\Activate.ps1
+python -m mlflow ui --backend-store-uri sqlite:///mlflow.db
 
 # Expected: MLflow UI available at http://localhost:5000
 # Leave this window open and running, then continue with the next steps
@@ -97,21 +96,11 @@ mlflow ui --backend-store-uri ./mlruns
 ```
 
 > **Troubleshooting: `mlflow : command not found`**
-> This means the folder containing `mlflow.exe` isn't on your `PATH`. Make sure the venv is
-> activated in that terminal (`.venv\Scripts\Activate.ps1`) — activation adds `.venv\Scripts`
-> to `PATH` for the session, which is where `pip install` puts `mlflow.exe`.
+> Run MLflow through the active environment's Python instead of relying on the `mlflow.exe` PATH entry:
 >
 > If it still isn't found (e.g. you installed without a venv), either run it via Python directly:
 > ```powershell
-> python -m mlflow ui --backend-store-uri ./mlruns
-> ```
-> or add pip's script directory to `PATH` permanently:
-> ```powershell
-> # Find the directory
-> python -m site --user-base
-> # Append \Python3xx\Scripts to that path, then add it to PATH for your user account:
-> [Environment]::SetEnvironmentVariable("Path", $env:Path + ";<paste-the-Scripts-path-here>", "User")
-> # Restart the terminal afterwards for the change to take effect
+> python -m mlflow ui --backend-store-uri sqlite:///mlflow.db
 > ```
 
 ```powershell
@@ -136,7 +125,7 @@ python -m src.training.train --config configs/default.yaml
 
 ```powershell
 # 7. Test the prediction endpoint (in a new terminal)
-curl.exe -X POST -F "file=@data/raw/ok/000.png" http://localhost:8000/predict
+curl.exe -X POST -F "file=@data/raw/ok/0000.png" http://localhost:8000/predict
 
 # Expected response:
 # {"prediction":"ok","confidence":0.95}
@@ -155,7 +144,7 @@ make test      # run the test suite
 make lint      # run ruff
 make serve     # start the FastAPI server (reload, port 8000)
 make docker    # docker build -t ballpen-defect-api .
-make clean     # remove artifacts, mlruns, and generated data
+make clean     # remove artifacts, MLflow data, and generated data
 ```
 
 ### Installing `make` on Windows
@@ -186,146 +175,55 @@ Alternatively, if you have WSL installed, `sudo apt install make` inside
 your WSL distro works too — just run `make <target>` from the repo folder
 mounted under `/mnt/c/...`.
 
-## CMMS production-line integration (live HMI inspection)
+## Production-line HMI with live vision QC
 
-Goal: every time the simulated line in `CMMS1\hmi.py` assembles (or rejects)
-a pen, a random "camera frame" is shown on the HMI, classified by the model
-trained in this repo, and the result (image, verdict, confidence) is
-persisted to a database — the same way a real vision station would report
-back to the line controller.
+This project now includes the same Tkinter production-line HMI layout as the
+production-line simulator, with an added **Vision Quality Control** panel. At
+final QC, the HMI takes a synthetic camera frame from `data/raw`, sends it to
+the trained model through this project's FastAPI `/predict` endpoint, and
+shows the image, pen number, predicted class, confidence, and model version.
+Green **OK** predictions pass the vision station; defect predictions appear
+in red and are rejected. Each successful inspection is also saved to
+`vision.db`. The HMI and API are separate processes; the HMI does not import
+PyTorch or contact MLflow directly.
 
-This assumes `CMMS1` is checked out as a sibling folder (`Advanced Programming
-Projects Gr1\CMMS1`, same as this repo) and that you've already completed
-Quick start steps 1–6 here (trained model at `artifacts/model.pt`, FastAPI
-serving on `http://localhost:8000`).
+### Run the HMI and model
 
-1. **Keep the two projects decoupled — call the model over HTTP.**
-   `hmi.py` has no `torch` dependency today; don't add one. Instead it talks
-   to the FastAPI service from this repo (Step 6) over `http://localhost:8000/predict`,
-   the same endpoint we tested with `curl` in Step 7.
-   *Expected outcome:* FastAPI (this repo) and the HMI (CMMS1) can run as two
-   independent processes, started separately.
+The model weights must exist at `artifacts/model.pt` and the generated camera
+images must exist under `data/raw`. Start the API first, then launch the HMI
+from this project folder:
 
-2. **Install two extra packages in the CMMS1 environment:**
-   ```powershell
-   pip install pillow requests
-   ```
-   *Why:* Pillow renders a PNG inside Tkinter (`ImageTk.PhotoImage`); `requests`
-   calls the `/predict` endpoint. Everything else `hmi.py` uses is stdlib.
+```powershell
+# Terminal 1 — from BallPenDefectDetection1, with .venv active
+.\.venv\Scripts\uvicorn src.api.app:app --reload --port 8000
 
-3. **Add a "camera" sampler**, `CMMS1\vision_camera.py`, that picks a random
-   PNG from this repo's generated dataset instead of a real frame grabber:
-   ```python
-   import os, random
-   from pathlib import Path
+# Terminal 2 — same project folder, also with .venv active
+python hmi.py
+```
 
-   DATA_DIR = Path(os.environ.get(
-       "BALLPEN_DATA_DIR",
-       Path(__file__).parent.parent / "BallPenDefectDetection" / "data" / "raw",
-   ))
+If needed, generate the sample camera images first:
 
-   def grab_frame() -> Path:
-       classes = [d for d in DATA_DIR.iterdir() if d.is_dir()]
-       cls = random.choice(classes)
-       return random.choice(list(cls.glob("*.png")))
-   ```
-   *Expected outcome:* `grab_frame()` returns a path like
-   `...\data\raw\ink_leak\0123.png`, picked uniformly across the 5 classes —
-   simulating an unknown incoming part.
+```powershell
+python data/generate_synthetic_data.py --out data/raw --n-per-class 400
+```
 
-4. **Add a vision client**, `CMMS1\vision_client.py`, wrapping the HTTP call:
-   ```python
-   import os, requests
+The model server can be checked at `http://127.0.0.1:8000/health`; the API
+reference is at `http://127.0.0.1:8000/docs`. Keep the API terminal running
+while using the HMI. If the API is unavailable, the panel displays **VISION
+OFFLINE** and the affected pen is held instead of being shipped.
 
-   API_URL = os.environ.get("BALLPEN_API_URL", "http://localhost:8000")
+### Verify saved inspection data
 
-   def classify(image_path) -> dict:
-       with open(image_path, "rb") as f:
-           r = requests.post(f"{API_URL}/predict",
-                              files={"file": (image_path.name, f, "image/png")},
-                              timeout=5)
-       r.raise_for_status()
-       return r.json()  # {"label": ..., "confidence": ..., "model_version": ...}
-   ```
-   *Expected outcome:* `classify(path)` returns the same JSON shape verified
-   in Quick start Step 7.
+After pressing **START** and allowing pens to reach final QC, inspect the most
+recent HMI/model results with:
 
-5. **Add a `vision_inspections` table** in a new SQLite file `CMMS1\vision.db`
-   (kept separate from the existing `cmms.db` maintenance schema), following
-   the same `sqlite3` pattern as `CMMS\cmms_database.py`:
-   ```sql
-   CREATE TABLE IF NOT EXISTS vision_inspections (
-       id              INTEGER PRIMARY KEY AUTOINCREMENT,
-       pen_serial      INTEGER NOT NULL,
-       image_path      TEXT NOT NULL,
-       predicted_label TEXT NOT NULL,
-       confidence      REAL NOT NULL,
-       model_version   TEXT,
-       is_defective    INTEGER NOT NULL,
-       created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-   );
-   ```
-   *Expected outcome:* a `VisionDB` helper class with an `insert(...)` method,
-   mirroring `CMmsDatabase`.
+```powershell
+python -c "import sqlite3; c=sqlite3.connect('vision.db'); print(c.execute('SELECT pen_serial, predicted_label, confidence, model_version, created_at FROM vision_inspections ORDER BY id DESC LIMIT 5').fetchall())"
+```
 
-6. **Emit a new event from the production line.** In `hmi.py`'s
-   `InstrumentedLine._assemble_one`, right after the `final_qc` stage (for
-   both the assembled and rejected outcomes), call `grab_frame()` +
-   `classify(...)` and push a new event type onto `self._q`:
-   ```python
-   EVT_VISION = "vision"
-   ...
-   frame = grab_frame()
-   result = classify(frame)
-   self._q.put({
-       "type": EVT_VISION,
-       "pen_serial": pen.serial,
-       "image_path": str(frame),
-       "label": result["label"],
-       "confidence": result["confidence"],
-       "model_version": result["model_version"],
-       "is_defective": result["label"] != "ok",
-   })
-   ```
-   *Expected outcome:* one `EVT_VISION` event per pen reaching final QC,
-   independent of the line's own simulated QC roll — the vision model judges
-   every pen on its own.
-
-7. **Add a "VISION INSPECTION" panel** to `HMI._build_ui`, next to
-   `_build_thermal_panel`: a `tk.Label(image=...)` for the frame plus
-   `StringVar`s for predicted label and confidence.
-
-8. **Handle `EVT_VISION` in `HMI._poll`**: load the image with
-   `ImageTk.PhotoImage(Image.open(image_path).resize((128, 128)))` (keep a
-   reference on `self`, e.g. `self._vision_img`, so Tkinter doesn't garbage
-   collect it), update the label/confidence text (green for `ok`, red
-   otherwise), and call `VisionDB.insert(...)` to persist the row.
-   *Expected outcome:* the panel updates live as the line runs, and each
-   update adds one row to `vision_inspections`.
-
-9. **Run it end-to-end:**
-   ```powershell
-   # Terminal 1 (this repo) — tracking + serving, as in Quick start Steps 4 & 6
-   mlflow ui --backend-store-uri ./mlruns
-   # Terminal 2 (this repo)
-   .venv\Scripts\uvicorn src.api.app:app --reload --port 8000
-   # Terminal 3 (CMMS1)
-   python hmi.py
-   ```
-   Press **START** and confirm the vision panel updates every cycle, then
-   check the database:
-   ```powershell
-   sqlite3 vision.db "select * from vision_inspections order by id desc limit 5;"
-   ```
-   *Expected outcome:* rows accumulate with plausible labels/confidences
-   matching what's shown on the panel.
-
-10. **Known gotchas that carry over from this repo:** the FastAPI endpoint
-    needs zero-padded filenames (`0000.png`, not `000.png`) — irrelevant here
-    since `grab_frame()` globs real filenames — and `mlflow ui`/training both
-    need `MLFLOW_ALLOW_FILE_STORE=true` set in whichever terminal runs them
-    (see Step 4/5 troubleshooting above); the HMI integration doesn't talk to
-    MLflow directly, so it's unaffected.
+The camera frames are sampled from the generated five-class dataset. This is a
+repeatable classroom demonstration of the trained model in the production
+flow, not a physical camera feed.
 
 ## Deliverables
 

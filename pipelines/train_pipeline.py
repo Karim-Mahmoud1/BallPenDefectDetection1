@@ -25,7 +25,7 @@ def main() -> None:
     if not root.exists() or not any(root.iterdir()):
         run([sys.executable, "data/generate_synthetic_data.py", "--out", "data/raw", "--n-per-class", "200"])
     run([sys.executable, "-m", "src.training.train", "--config", "configs/default.yaml"])
-    print("\nPipeline finished. See ./mlruns and ./artifacts for outputs.")
+    print("\nPipeline finished. See ./mlflow.db and ./artifacts for outputs.")
 
 
 if __name__ == "__main__":

@@ -32,5 +32,5 @@ artifacts:
   reference_profile: artifacts/reference_profile.json
 
 mlflow:
-  tracking_uri: ./mlruns
+  tracking_uri: sqlite:///mlflow.db
   promote_to: Staging                # Staging | Production | None
